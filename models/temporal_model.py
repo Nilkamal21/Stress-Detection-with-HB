@@ -1,15 +1,10 @@
 """
 models/temporal_model.py
-Phase 3 (Tri-Objective Multi-Task Temporal Stress Inference) — Steps 20 & 21: Recurrent Multi-Task Model.
+Phase 3 (Temporal Stress Inference) — Steps 20 & 21: Recurrent Temporal Model.
 
 Models temporal relationships across video frame sequences using a Gated Recurrent Unit (GRU)
-with Temporal Attention Pooling to predict three synchronized physiological/affective indicators:
-    [f_1, f_2, ..., f_W] -> Bidirectional GRU -> Temporal Attention
-                                                         │
-                                ┌────────────────────────┼────────────────────────┐
-                                ▼                        ▼                        ▼
-                       [Stress Classifier]         [HR Regressor]           [BVP Regressor]
-                        Logits: [B, 2]             BPM: [B, 1]              Waveform: [B, W]
+with Temporal Attention Pooling to detect dynamic micro-expressions and facial stress patterns:
+    [f_1, f_2, ..., f_W] -> Bidirectional GRU -> Temporal Attention -> Stress Classifier.
 """
 
 import os
@@ -53,12 +48,10 @@ class TemporalAttention(nn.Module):
 
 class TemporalStressGRU(nn.Module):
     """
-    Tri-Objective Multi-Task Recurrent temporal network for affective & physiological stress inference.
+    Recurrent temporal network for affective & facial stress inference.
     Takes sequences of frame feature vectors [B, W, input_dim] and outputs:
     1. stress_logits: [B, num_classes] (Binary Calm vs. Cognitive Stress)
-    2. hr_pred: [B, 1] (Continuous Heart Rate in BPM)
-    3. bvp_pred: [B, W] (Continuous Blood Volume Pulse vascular waveform)
-    4. weights: [B, W, 1] (Temporal attention weights)
+    2. weights: [B, W, 1] (Temporal attention weights)
     """
     def __init__(
         self,
@@ -91,7 +84,7 @@ class TemporalStressGRU(nn.Module):
         rnn_out_dim = hidden_dim * 2 if bidirectional else hidden_dim
         self.attention = TemporalAttention(rnn_out_dim)
 
-        # Head 1: Binary Stress Classifier (Calm vs. Acute Mental Stress)
+        # Head: Binary Stress Classifier (Calm vs. Acute Mental Stress)
         self.classifier = nn.Sequential(
             nn.Linear(rnn_out_dim, 64),
             nn.BatchNorm1d(64),
@@ -100,38 +93,18 @@ class TemporalStressGRU(nn.Module):
             nn.Linear(64, num_classes)
         )
 
-        # Head 2: Heart Rate (HR) Regressor in Beats Per Minute (BPM)
-        self.hr_head = nn.Sequential(
-            nn.Linear(rnn_out_dim, 32),
-            nn.ReLU(),
-            nn.Linear(32, 1)
-        )
-
-        # Head 3: Blood Volume Pulse (BVP) Waveform Regressor (W-length pulse curve)
-        self.bvp_head = nn.Sequential(
-            nn.Linear(rnn_out_dim, 64),
-            nn.ReLU(),
-            nn.Linear(64, window_size)
-        )
-
     def forward(self, x):
         """
         Args:
             x: Feature sequence tensor of shape (batch_size, window_size, input_dim)
         Returns:
             stress_logits: (batch_size, num_classes)
-            hr_pred: (batch_size, 1)
-            bvp_pred: (batch_size, window_size)
             weights: (batch_size, window_size, 1)
         """
         rnn_out, _ = self.gru(x)  # shape: (batch_size, window_size, rnn_out_dim)
         context, weights = self.attention(rnn_out)  # shape: (batch_size, rnn_out_dim)
-        
         stress_logits = self.classifier(context)
-        hr_pred = self.hr_head(context)
-        bvp_pred = self.bvp_head(context)
-
-        return stress_logits, hr_pred, bvp_pred, weights
+        return stress_logits, weights
 
 
 class TwoStreamTemporalStressGRU(nn.Module):
@@ -139,7 +112,7 @@ class TwoStreamTemporalStressGRU(nn.Module):
     Two-Stream Multi-Scale Temporal Network (Change 2):
     Stream A (Micro / Fast): W_micro frames (default 10 frames = ~1.7s) to detect rapid micro-expressions.
     Stream B (Macro / Slow): W_macro frames (default 30 frames spanning 10s) to detect sustained baseline cognitive stress.
-    Fused via Concatenation + Attention Pooling -> Tri-Objective Heads (Stress, HR, BVP).
+    Fused via Concatenation + Attention Pooling -> Stress Classifier.
     """
     def __init__(
         self,
@@ -184,27 +157,13 @@ class TwoStreamTemporalStressGRU(nn.Module):
         # Fused Representation
         fused_dim = rnn_out_dim * 2
 
-        # Head 1: Binary Stress Classifier
+        # Head: Binary Stress Classifier
         self.classifier = nn.Sequential(
             nn.Linear(fused_dim, 64),
             nn.BatchNorm1d(64),
             nn.ReLU(),
             nn.Dropout(dropout),
             nn.Linear(64, num_classes)
-        )
-
-        # Head 2: Heart Rate (BPM) Regressor
-        self.hr_head = nn.Sequential(
-            nn.Linear(fused_dim, 32),
-            nn.ReLU(),
-            nn.Linear(32, 1)
-        )
-
-        # Head 3: BVP Waveform Regressor
-        self.bvp_head = nn.Sequential(
-            nn.Linear(fused_dim, 64),
-            nn.ReLU(),
-            nn.Linear(64, micro_window_size)
         )
 
     def forward(self, micro_x, macro_x=None):
@@ -214,8 +173,6 @@ class TwoStreamTemporalStressGRU(nn.Module):
             macro_x: [B, W_macro, input_dim] (optional fallback to micro_x)
         Returns:
             stress_logits: [B, num_classes]
-            hr_pred: [B, 1]
-            bvp_pred: [B, micro_window_size]
             weights: (weights_micro, weights_macro)
         """
         if macro_x is None:
@@ -231,16 +188,14 @@ class TwoStreamTemporalStressGRU(nn.Module):
         ctx_fused = torch.cat([ctx_micro, ctx_macro], dim=-1)
 
         stress_logits = self.classifier(ctx_fused)
-        hr_pred = self.hr_head(ctx_fused)
-        bvp_pred = self.bvp_head(ctx_fused)
 
-        return stress_logits, hr_pred, bvp_pred, (w_micro, w_macro)
+        return stress_logits, (w_micro, w_macro)
 
 
 class EndToEndTemporalStressModel(nn.Module):
     """
-    Full end-to-end multi-task inference pipeline:
-    Raw Video Windows [B, W, 3, 224, 224] -> CNN Backbone -> BiGRU -> (Stress, HR, BVP).
+    Full end-to-end facial stress inference pipeline:
+    Raw Video Windows [B, W, 3, 224, 224] -> CNN Backbone -> BiGRU -> (Stress, Weights).
     """
     def __init__(self, visual_encoder, temporal_rnn):
         super().__init__()
@@ -253,8 +208,6 @@ class EndToEndTemporalStressModel(nn.Module):
             video_tensor: Shape (batch_size, window_size, 3, 224, 224)
         Returns:
             stress_logits: (batch_size, num_classes)
-            hr_pred: (batch_size, 1)
-            bvp_pred: (batch_size, window_size)
             weights: (batch_size, window_size, 1)
         """
         b, w, c, h, d = video_tensor.shape
@@ -265,9 +218,9 @@ class EndToEndTemporalStressModel(nn.Module):
 
 
 def run_temporal_model_test():
-    """Standalone diagnostic verifying Step 3.2 multi-task architecture."""
+    """Standalone diagnostic verifying Step 3.2 facial stress architecture."""
     print("=" * 65)
-    print("  Phase 3 — Tri-Objective Multi-Task Temporal Model Diagnostic")
+    print("  Phase 3 — Facial Temporal Stress Model Diagnostic")
     print("=" * 65)
 
     batch_size = 4
@@ -277,17 +230,15 @@ def run_temporal_model_test():
     model = TemporalStressGRU(input_dim=feature_dim, hidden_dim=64, num_classes=2, window_size=window_size)
     dummy_features = torch.randn(batch_size, window_size, feature_dim)
 
-    logits, hr_pred, bvp_pred, weights = model(dummy_features)
+    logits, weights = model(dummy_features)
     print(f"[Input Sequence]         : {list(dummy_features.shape)} [Batch, Window, Dim]")
     print(f"[1. Stress Logits]       : {list(logits.shape)} [Batch, 2]")
-    print(f"[2. Heart Rate (HR)]     : {list(hr_pred.shape)} [Batch, 1]")
-    print(f"[3. BVP Pulse Waveform]  : {list(bvp_pred.shape)} [Batch, {window_size}]")
-    print(f"[4. Attention Weights]   : {list(weights.shape)} [Batch, Window, 1]")
+    print(f"[2. Attention Weights]   : {list(weights.shape)} [Batch, Window, 1]")
 
     weight_sums = weights.sum(dim=1).squeeze(-1)
     print(f"[Attention Sums (==1.0)] : {weight_sums.tolist()}")
     print("=" * 65)
-    print("[SUCCESS] Tri-Objective Multi-Task Temporal Model verified!")
+    print("[SUCCESS] Facial Temporal Stress Model verified!")
 
 
 if __name__ == "__main__":

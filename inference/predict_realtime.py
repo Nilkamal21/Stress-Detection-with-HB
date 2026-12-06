@@ -1,16 +1,16 @@
 """
 inference/predict_realtime.py
-Phase 4 (Tri-Objective Real-Time Temporal Inference HUD) — Steps 23, 24, 25 & 26.
+Phase 4 (Real-Time Temporal Stress Inference HUD) — Steps 23, 24, 25 & 26.
 
 Implements real-time sliding window temporal inference over live webcam or recorded video:
 1. Continuous frame capture and real-time face detection/tracking (MediaPipe BlazeFace).
 2. Standardized 224x224 face normalization and feature extraction (Phase 2 Backbone).
 3. Rolling 10-frame sliding window buffer [F_t-9, ..., F_t].
-4. Tri-Objective Inference:
-   - Affective Mental Stress Alert (Calm vs. Acute Stress with Step 22 Temporal Smoothing)
-   - Real-Time Heart Rate Telemetry (Continuous BPM)
+4. Facial Stress Inference (untouched Phase 3 BiGRU + Step 22 Temporal Smoothing).
+5. Prebuilt Zero-Training Physiological Inference via open-rppg:
+   - Real-Time Heart Rate Telemetry (Continuous BPM + SQI + HRV)
    - Real-Time Blood Volume Pulse (BVP) Oscilloscope Waveform Display
-5. Overlays a medical-grade Heads-Up Display (HUD) with live gauges and telemetry.
+6. Overlays a medical-grade Heads-Up Display (HUD) with live gauges and telemetry.
 """
 
 import os
@@ -23,6 +23,9 @@ import numpy as np
 import cv2
 import torch
 from torchvision import transforms
+from scipy.interpolate import CubicSpline
+from scipy.signal import find_peaks
+import rppg
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
@@ -30,16 +33,18 @@ from models.efficientnet_encoder import EfficientNetEncoder
 from models.emotion_classifier import EmotionClassifier, EndToEndEmotionModel
 from models.temporal_model import TemporalStressGRU, TwoStreamTemporalStressGRU
 from datasets.rafdb_dataset import RAFDB_IDX_TO_NAME
+from inference.stress_fusion import StressFusionEngine
 
 REALTIME_RESULTS_DIR = os.path.join(config.RESULTS_DIR, "realtime")
 
 
 class RealtimeTemporalStressPipeline:
     """
-    End-to-End Real-Time Multi-Task Stress & Physiological Inference Engine.
-    Maintains a rolling temporal buffer of 10 frames and applies moving-average smoothing.
+    End-to-End Real-Time Facial Stress & open-rppg Physiological Inference Engine.
+    Maintains a rolling temporal buffer of 10 frames for facial stress (untouched)
+    and uses open-rppg for Heart Rate (BPM), HRV, and BVP waveform extraction.
     """
-    def __init__(self, window_size=10, smooth_k=3, device=None):
+    def __init__(self, window_size=10, smooth_k=3, device=None, rppg_model_name="FacePhys.rlap"):
         self.window_size = window_size
         self.smooth_k = smooth_k
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -150,8 +155,22 @@ class RealtimeTemporalStressPipeline:
         self.feature_buffer = deque(maxlen=self.micro_window_size)
         self.macro_feature_buffer = deque(maxlen=self.macro_span_frames)
         self.smooth_buffer = deque(maxlen=self.smooth_k)
-        self.hr_smooth_buffer = deque(maxlen=5)
+        self.hr_smooth_buffer = deque(maxlen=10)
         self.bvp_history = deque(maxlen=80)
+        self._last_facial_sample_ts = 0.0
+        self._facial_sample_interval = 1.0 / 6.0
+
+        # 3b. Prebuilt open-rppg Physiological Extractor (HR + BVP + HRV, zero training)
+        self.rppg_model_name = rppg_model_name
+        self.rppg_model = rppg.Model(rppg_model_name)
+        self.rppg_model.__enter__()
+        self._rppg_active = True
+        self._last_rppg_query_ts = 0.0
+        self.latest_hr_bpm = None
+        self.latest_sqi = None
+        self.latest_hrv = {}
+        self.fusion_engine = StressFusionEngine(smooth_k=self.smooth_k)
+        print(f"[open-rppg] Initialized '{rppg_model_name}' for HB & BVP extraction.")
 
         # 4. Image Preprocessing Transform
         self.transform = transforms.Compose([
@@ -169,6 +188,20 @@ class RealtimeTemporalStressPipeline:
             self.detector = None
 
         print(f"[Pipeline] Initialized on {self.device} (Buffer={window_size}, SmoothK={smooth_k})")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def close(self):
+        """Cleanly shuts down open-rppg background threads."""
+        if getattr(self, "_rppg_active", False) and getattr(self, "rppg_model", None) is not None:
+            try:
+                self.rppg_model.__exit__(None, None, None)
+            finally:
+                self._rppg_active = False
 
     def detect_face(self, frame_bgr):
         """Detects the primary face bounding box (x, y, w, h) via MediaPipe or crop heuristic."""
@@ -199,6 +232,46 @@ class RealtimeTemporalStressPipeline:
         tensor = self.transform(face_resized).unsqueeze(0).to(self.device)
         return tensor
 
+    def _update_hr_robust(self, hr_val, sqi_val):
+        """Rejects 2x harmonic spikes / noisy jumps and updates HR with a rolling median."""
+        if hr_val is None or not np.isfinite(hr_val):
+            return
+        hr = float(hr_val)
+        if hr < 45.0 or hr > 165.0:
+            return
+        sqi = float(sqi_val) if (sqi_val is not None and np.isfinite(sqi_val)) else 0.5
+        if len(self.hr_smooth_buffer) >= 3:
+            med = float(np.median(self.hr_smooth_buffer))
+            is_harmonic_jump = abs(hr - 2.0 * med) < 20.0 and med < 90.0
+            is_noisy_jump = abs(hr - med) > 18.0 and sqi < 0.60
+            if is_harmonic_jump or is_noisy_jump:
+                return
+        self.hr_smooth_buffer.append(hr)
+        self.latest_hr_bpm = float(np.median(self.hr_smooth_buffer))
+
+    def _estimate_hrv_from_bvp(self, bvp_wave, fs=30.0):
+        """Computes fallback RMSSD and SDNN directly from upsampled BVP peaks."""
+        arr = np.asarray(bvp_wave, dtype=np.float64)
+        if len(arr) < int(fs * 4):
+            return {}
+        try:
+            t_orig = np.arange(len(arr), dtype=np.float64) / fs
+            up_fs = 120.0
+            t_up = np.linspace(t_orig[0], t_orig[-1], int(round((t_orig[-1] - t_orig[0]) * up_fs)))
+            bvp_up = CubicSpline(t_orig, arr)(t_up)
+            peaks, _ = find_peaks(bvp_up, distance=int(0.46 * up_fs), prominence=0.45)
+            if len(peaks) < 5:
+                return {}
+            ibis_ms = np.diff(peaks) / up_fs * 1000.0
+            ibis_ms = ibis_ms[(ibis_ms >= 420.0) & (ibis_ms <= 1400.0)]
+            if len(ibis_ms) < 4:
+                return {}
+            rmssd = float(np.sqrt(np.mean(np.diff(ibis_ms) ** 2)))
+            sdnn = float(np.std(ibis_ms))
+            return {"rmssd": rmssd, "sdnn": sdnn}
+        except Exception:
+            return {}
+
     def process_frame(self, frame_bgr):
         """
         Executes real-time multi-task inference on a single incoming frame:
@@ -206,6 +279,11 @@ class RealtimeTemporalStressPipeline:
         """
         t0 = time.time()
         h, w = frame_bgr.shape[:2]
+
+        # 0. Feed frame to open-rppg (expects RGB uint8)
+        if self._rppg_active:
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            self.rppg_model.update_frame(frame_rgb, ts=t0)
 
         # 1. Detect & Crop Face
         (x, y, fw, fh), face_detected = self.detect_face(frame_bgr)
@@ -230,10 +308,12 @@ class RealtimeTemporalStressPipeline:
             emotion_name = RAFDB_IDX_TO_NAME.get(emotion_idx, "Neutral")
             emotion_conf = float(emotion_probs[emotion_idx])
 
-        # 3. Update Rolling Feature Buffers
+        # 3. Update Rolling Feature Buffers at ~6 FPS (matches Phase 3 training cadence)
         feat_cpu = feat.squeeze(0).cpu()
-        self.feature_buffer.append(feat_cpu)
-        self.macro_feature_buffer.append(feat_cpu)
+        if len(self.feature_buffer) == 0 or (t0 - self._last_facial_sample_ts >= self._facial_sample_interval):
+            self._last_facial_sample_ts = t0
+            self.feature_buffer.append(feat_cpu)
+            self.macro_feature_buffer.append(feat_cpu)
 
         # Build micro sequence tensor [1, micro_w, 1280]
         micro_list = list(self.feature_buffer)
@@ -241,7 +321,7 @@ class RealtimeTemporalStressPipeline:
             micro_list.append(micro_list[-1])
         micro_tensor = torch.stack(micro_list, dim=0).unsqueeze(0).to(self.device)
 
-        # 4. Multi-Task Temporal Inference
+        # 4. Facial Temporal Stress Inference (untouched facial stress head)
         with torch.no_grad():
             if self.is_two_stream:
                 macro_list = list(self.macro_feature_buffer)
@@ -251,73 +331,98 @@ class RealtimeTemporalStressPipeline:
                 out = self.temporal_gru(micro_tensor, macro_tensor)
             else:
                 out = self.temporal_gru(micro_tensor)
-            if len(out) == 4:
-                stress_logits, pred_hr, pred_bvp, attn_weights = out
-                raw_stress = float(torch.softmax(stress_logits, dim=1)[0, 1].cpu().item())
-                raw_hr = float(pred_hr[0, 0].cpu().item())
-                bvp_slice = pred_bvp[0].cpu().numpy()
-            else:
-                stress_logits, attn_weights = out
-                raw_stress = float(torch.softmax(stress_logits, dim=1)[0, 1].cpu().item())
-                raw_hr = 70.0 + (raw_stress * 22.0)
-                bvp_slice = None
+            stress_logits = out[0]
+            raw_stress = float(torch.softmax(stress_logits, dim=1)[0, 1].cpu().item())
 
-        # 5. Temporal Smoothing & Telemetry Buffer Update
+        # 5. Temporal Smoothing & open-rppg Telemetry Update
         self.smooth_buffer.append(raw_stress)
         smoothed_stress = float(np.mean(self.smooth_buffer))
 
-        self.hr_smooth_buffer.append(raw_hr)
-        smoothed_hr = float(np.mean(self.hr_smooth_buffer))
+        if self._rppg_active and self.rppg_model.has_signal and (t0 - self._last_rppg_query_ts >= 0.5):
+            self._last_rppg_query_ts = t0
+            # Query HR & SQI without HRV first so HeartPy spline errors never wipe out HR/SQI.
+            rppg_res = self.rppg_model.hr(start=-15, end=None, return_hrv=False)
+            if rppg_res is not None:
+                sqi_val = rppg_res.get("SQI")
+                if sqi_val is not None and np.isfinite(sqi_val):
+                    self.latest_sqi = float(sqi_val)
+                self._update_hr_robust(rppg_res.get("hr"), self.latest_sqi)
 
-        if bvp_slice is not None:
-            # Append latest pulse point
-            self.bvp_history.append(float(bvp_slice[-1]))
-        else:
-            # Fallback synthetic cardiac pulse point
-            t_now = time.time()
-            self.bvp_history.append(float(np.sin(t_now * (smoothed_hr / 60.0 * 2.0 * np.pi))))
+            bvp_wave, _ = self.rppg_model.bvp(start=-15, end=None)
+            if len(bvp_wave) > 0:
+                self.bvp_history.clear()
+                self.bvp_history.extend([float(v) for v in bvp_wave[-80:]])
+
+            # Prefer open-rppg HRV when SQI > 0.5, otherwise fall back to BVP peak HRV.
+            hrv_val = {}
+            if self.latest_sqi is not None and self.latest_sqi > 0.5:
+                hrv_res = self.rppg_model.hr(start=-15, end=None, return_hrv=True)
+                if hrv_res and isinstance(hrv_res.get("hrv"), dict):
+                    hrv_val = hrv_res["hrv"]
+            if not hrv_val and len(bvp_wave) >= 90:
+                hrv_val = self._estimate_hrv_from_bvp(bvp_wave, fs=float(getattr(self.rppg_model, "fps", 30.0)))
+            if hrv_val:
+                self.latest_hrv = hrv_val
 
         latency_ms = (time.time() - t0) * 1000.0
 
-        # 6. Render Multi-Task Heads-Up Display (HUD)
+        # 5b. 3-Input Multimodal Stress Fusion (Facial + HB + BVP/HRV)
+        fusion = self.fusion_engine.fuse(
+            facial_stress_prob=smoothed_stress,
+            emotion=emotion_name,
+            emotion_conf=emotion_conf,
+            hr_bpm=self.latest_hr_bpm,
+            hrv=self.latest_hrv,
+            sqi=self.latest_sqi,
+        )
+
+        # 6. Render Heads-Up Display (HUD)
         annotated_frame = self.render_hud(
             frame_bgr=frame_bgr,
             bbox=(x1, y1, x2 - x1, y2 - y1),
             emotion=emotion_name,
             emotion_conf=emotion_conf,
-            stress_prob=smoothed_stress,
-            raw_stress=raw_stress,
-            heart_rate=smoothed_hr,
+            facial_stress_prob=smoothed_stress,
+            fusion=fusion,
+            heart_rate=self.latest_hr_bpm,
+            sqi=self.latest_sqi,
+            hrv=self.latest_hrv,
             latency_ms=latency_ms,
             face_detected=face_detected
         )
 
         return annotated_frame, {
+            "verdict": fusion["verdict"],
+            "is_stressed": fusion["is_stressed"],
+            "combined_stress_prob": fusion["combined_score"],
+            "mode_label": fusion["mode_label"],
+            "active_signals_count": fusion["active_signals_count"],
             "emotion": emotion_name,
             "emotion_conf": emotion_conf,
+            "facial_stress_prob": smoothed_stress,
             "stress_prob": smoothed_stress,
             "raw_stress": raw_stress,
-            "heart_rate_bpm": smoothed_hr,
+            "facial_score": fusion["facial_score"],
+            "hr_score": fusion["hr_score"],
+            "bvp_hrv_score": fusion["bvp_hrv_score"],
+            "heart_rate_bpm": self.latest_hr_bpm,
+            "sqi": self.latest_sqi,
+            "hrv": self.latest_hrv,
+            "bvp_ready": len(self.bvp_history) > 5,
             "latency_ms": latency_ms,
             "bbox": [x1, y1, x2 - x1, y2 - y1]
         }
 
-    def render_hud(self, frame_bgr, bbox, emotion, emotion_conf, stress_prob, raw_stress, heart_rate, latency_ms, face_detected):
-        """Draws a clinical/research heads-up display with stress alert, HR, and pulse oscilloscope."""
+    def render_hud(self, frame_bgr, bbox, emotion, emotion_conf, facial_stress_prob, fusion, heart_rate, sqi, hrv, latency_ms, face_detected):
+        """Draws a heads-up display with the 3-signal Stress/Not-Stressed verdict, inputs, and BVP pulse."""
         vis = frame_bgr.copy()
         h, w = vis.shape[:2]
         x, y, bw, bh = bbox
 
-        # Stress State Badge Color Coding
-        if stress_prob < 0.40:
-            status_text = "CALM / BASELINE"
-            color = (0, 200, 0)  # Green
-        elif stress_prob < 0.65:
-            status_text = "ELEVATED AFFECT"
-            color = (0, 200, 255)  # Amber
-        else:
-            status_text = "HIGH STRESS ALERT"
-            color = (0, 0, 230)  # Red
+        is_stressed = fusion["is_stressed"]
+        combined_prob = fusion["combined_score"]
+        verdict = fusion["verdict"]
+        color = (0, 0, 230) if is_stressed else (0, 200, 0)
 
         # Face Bounding Box
         box_thickness = 2 if face_detected else 1
@@ -325,31 +430,62 @@ class RealtimeTemporalStressPipeline:
         cv2.rectangle(vis, (x, y), (x + bw, y + bh), box_color, box_thickness)
 
         # Top Information Banner Overlay
+        banner_h = 98
         overlay = vis.copy()
-        cv2.rectangle(overlay, (0, 0), (w, 80), (20, 20, 20), -1)
-        cv2.addWeighted(overlay, 0.75, vis, 0.25, 0, vis)
+        cv2.rectangle(overlay, (0, 0), (w, banner_h), (20, 20, 20), -1)
+        cv2.addWeighted(overlay, 0.78, vis, 0.22, 0, vis)
 
-        # 1. Stress Status Badge
-        cv2.putText(vis, f"STATE: {status_text}", (20, 30), cv2.FONT_HERSHEY_DUPLEX, 0.75, color, 2)
+        # 1. Final 3-Signal Verdict Badge
+        cv2.putText(vis, f"RESULT: {verdict}", (15, 28), cv2.FONT_HERSHEY_DUPLEX, 0.72, color, 2)
 
-        # 2. Emotion Tag & Telemetry
-        cv2.putText(vis, f"AFFECT: {emotion} ({emotion_conf*100:.0f}%)", (20, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (220, 220, 220), 1)
+        # 2. Input 1 — Facial Emotion + Calibrated Facial Stress
+        cv2.putText(
+            vis,
+            f"1. FACIAL: {emotion} ({emotion_conf*100:.0f}%) | Facial: {fusion['facial_score']*100:.0f}%",
+            (15, 56),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (225, 225, 225),
+            1,
+        )
 
-        # 3. Heart Rate (BPM) Badge
-        hr_color = (0, 220, 255) if heart_rate < 85 else (0, 120, 255) if heart_rate < 100 else (0, 0, 255)
-        cv2.putText(vis, f"HR: {heart_rate:4.1f} BPM", (270, 60), cv2.FONT_HERSHEY_DUPLEX, 0.60, hr_color, 2)
+        # 3. Inputs 2 & 3 — HB (BPM) & BVP/HRV (RMSSD) from open-rppg
+        hb_str = f"{heart_rate:.1f} BPM" if heart_rate is not None else "buffering"
+        rmssd_val = hrv.get("rmssd") if isinstance(hrv, dict) else None
+        if rmssd_val is not None:
+            bvp_str = f"RMSSD {rmssd_val:.0f}ms"
+        elif sqi is not None:
+            bvp_str = f"SQI {sqi:.2f}"
+        else:
+            bvp_str = "buffering"
+
+        phys_color = (0, 220, 255) if heart_rate is not None else (170, 170, 170)
+        cv2.putText(
+            vis,
+            f"2. HB: {hb_str}  |  3. BVP/HRV: {bvp_str}",
+            (15, 82),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            phys_color,
+            1,
+        )
 
         # 4. Real-Time FPS / Latency
         fps = 1000.0 / max(latency_ms, 1e-3)
-        cv2.putText(vis, f"{fps:.1f} FPS | {latency_ms:.1f}ms", (w - 180, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (180, 180, 180), 1)
+        cv2.putText(vis, f"{fps:.1f} FPS | {latency_ms:.1f}ms", (max(w - 210, 10), 25), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (185, 185, 185), 1)
 
-        # 5. Stress Meter Gauge (Progress Bar)
-        meter_x, meter_y, meter_w, meter_h = w - 240, 45, 220, 18
+        # 5. Combined Stress Meter Gauge (Progress Bar)
+        meter_w = min(220, max(140, w // 3))
+        meter_x, meter_y, meter_h = max(w - meter_w - 15, 10), 38, 18
         cv2.rectangle(vis, (meter_x, meter_y), (meter_x + meter_w, meter_y + meter_h), (60, 60, 60), -1)
-        fill_w = int(meter_w * min(max(stress_prob, 0.0), 1.0))
+        fill_w = int(meter_w * min(max(combined_prob, 0.0), 1.0))
         cv2.rectangle(vis, (meter_x, meter_y), (meter_x + fill_w, meter_y + meter_h), color, -1)
         cv2.rectangle(vis, (meter_x, meter_y), (meter_x + meter_w, meter_y + meter_h), (200, 200, 200), 1)
-        cv2.putText(vis, f"Stress: {stress_prob*100:.1f}%", (meter_x + 35, meter_y + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+        cv2.putText(vis, f"Combined: {combined_prob*100:.1f}%", (meter_x + 12, meter_y + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (255, 255, 255), 1)
+
+        # 6. Active Signals Mode Indicator
+        mode_color = (0, 230, 140) if fusion["active_signals_count"] == 3 else (0, 200, 255)
+        cv2.putText(vis, fusion["mode_label"], (meter_x, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.39, mode_color, 1)
 
         # 6. Mini Blood Volume Pulse (BVP) Oscilloscope Box (Bottom Right)
         if len(self.bvp_history) > 5:
@@ -391,7 +527,7 @@ def run_realtime_webcam(camera_id=0):
     if not cap.isOpened():
         raise RuntimeError(f"Could not open webcam index {camera_id}. Please check connection.")
 
-    window_title = "Affective & Physiological Stress HUD (Multi-Task: Stress + HR + BVP)"
+    window_title = "Affective Stress + open-rppg HUD (Stress + HR + BVP)"
     cv2.namedWindow(window_title, cv2.WINDOW_NORMAL)
 
     try:
@@ -410,6 +546,7 @@ def run_realtime_webcam(camera_id=0):
                 print("[INFO] User terminated session.")
                 break
     finally:
+        pipeline.close()
         cap.release()
         cv2.destroyAllWindows()
 
