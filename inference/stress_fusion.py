@@ -1,11 +1,11 @@
 """
 inference/stress_fusion.py
-Zero-training 3-input decision-level stress fusion engine.
+Zero-training 3-input decision-level stress fusion engine with adaptive personal baseline.
 
 Combines three independent signals without modifying or retraining any neural network:
 1. Facial Affect & Facial Stress (from untouched Phase 2 + Phase 3 facial models)
 2. Heart Beat / Heart Rate in BPM (from prebuilt open-rppg)
-3. BVP / HRV metrics (RMSSD, LF/HF, and SQI from prebuilt open-rppg)
+3. BVP / HRV metrics (RMSSD, LF/HF, SDNN, and SQI from prebuilt open-rppg)
 """
 
 from collections import deque
@@ -13,16 +13,15 @@ import math
 import numpy as np
 
 
-# Emotion adjustment applied proportionally to emotion confidence.
-# Helps suppress false positives from resting Neutral/Happy webcam faces.
+# Modest emotion modulation applied proportionally to emotion confidence.
 EMOTION_STRESS_MODIFIERS = {
-    "Fear": 0.25,
-    "Anger": 0.20,
-    "Disgust": 0.15,
-    "Sadness": 0.10,
-    "Surprise": 0.00,
-    "Neutral": -0.22,
-    "Happiness": -0.30,
+    "Fear": 0.14,
+    "Anger": 0.12,
+    "Disgust": 0.10,
+    "Sadness": 0.06,
+    "Surprise": 0.02,
+    "Neutral": -0.08,
+    "Happiness": -0.22,
 }
 
 
@@ -41,20 +40,22 @@ def _is_valid_number(value):
 class StressFusionEngine:
     """
     Combines Facial Emotion/Stress, Heart Beat (BPM), and BVP/HRV into a final
-    binary verdict ('STRESSED' vs 'NOT STRESSED') with false-positive calibration
-    and graceful fallback while open-rppg is buffering.
+    binary verdict ('STRESSED' vs 'NOT STRESSED') using an adaptive personal
+    resting baseline so individual HR/HRV differences are respected.
     """
 
     def __init__(
         self,
-        facial_weight=0.34,
-        hr_weight=0.33,
-        bvp_hrv_weight=0.33,
-        decision_threshold=0.55,
-        hr_calm_bpm=82.0,
-        hr_stress_bpm=112.0,
-        rmssd_calm_ms=45.0,
+        facial_weight=0.36,
+        hr_weight=0.36,
+        bvp_hrv_weight=0.28,
+        decision_threshold=0.52,
+        hr_delta_scale_bpm=12.0,
+        hr_abs_calm_bpm=85.0,
+        hr_abs_stress_bpm=115.0,
+        rmssd_calm_ms=42.0,
         rmssd_stress_ms=15.0,
+        baseline_samples_needed=12,
         min_sqi_threshold=0.15,
         smooth_k=3,
     ):
@@ -62,42 +63,72 @@ class StressFusionEngine:
         self.hr_weight = hr_weight
         self.bvp_hrv_weight = bvp_hrv_weight
         self.decision_threshold = decision_threshold
-        self.hr_calm_bpm = hr_calm_bpm
-        self.hr_stress_bpm = hr_stress_bpm
+        self.hr_delta_scale_bpm = hr_delta_scale_bpm
+        self.hr_abs_calm_bpm = hr_abs_calm_bpm
+        self.hr_abs_stress_bpm = hr_abs_stress_bpm
         self.rmssd_calm_ms = rmssd_calm_ms
         self.rmssd_stress_ms = rmssd_stress_ms
+        self.baseline_samples_needed = max(3, int(baseline_samples_needed))
         self.min_sqi_threshold = min_sqi_threshold
         self._score_buffer = deque(maxlen=max(1, int(smooth_k)))
+        self._hr_baseline_samples = []
+        self._rmssd_baseline_samples = []
+        self.hr_baseline = None
+        self.rmssd_baseline = None
 
     def reset(self):
-        """Clears the rolling fusion score buffer between videos/subjects."""
+        """Clears rolling fusion buffers and personal baseline between videos/subjects."""
         self._score_buffer.clear()
+        self._hr_baseline_samples.clear()
+        self._rmssd_baseline_samples.clear()
+        self.hr_baseline = None
+        self.rmssd_baseline = None
+
+    def _update_baselines(self, hr_bpm=None, hrv=None):
+        """Captures an adaptive personal resting baseline during the initial calm window."""
+        if _is_valid_number(hr_bpm) and len(self._hr_baseline_samples) < self.baseline_samples_needed:
+            self._hr_baseline_samples.append(float(hr_bpm))
+            if len(self._hr_baseline_samples) >= 4:
+                self.hr_baseline = float(np.percentile(self._hr_baseline_samples, 25))
+
+        if isinstance(hrv, dict) and _is_valid_number(hrv.get("rmssd")):
+            if len(self._rmssd_baseline_samples) < self.baseline_samples_needed:
+                self._rmssd_baseline_samples.append(float(hrv["rmssd"]))
+                if len(self._rmssd_baseline_samples) >= 4:
+                    self.rmssd_baseline = float(np.percentile(self._rmssd_baseline_samples, 75))
 
     def compute_facial_score(self, facial_stress_prob, emotion="Neutral", emotion_conf=0.0):
         """
-        Calibrates the raw facial temporal probability (which fires high on
-        live 30 FPS webcam resting faces) and modulates it with detected emotion.
+        Maps raw facial temporal probability around its operating region and
+        modulates gently by detected emotion without suppressing concentrated faces.
         """
         raw = _clamp01(float(facial_stress_prob))
-        # Calibrate deadzone around 0.50 operating point and scale max raw contribution
-        # so resting Neutral/Happy faces stay in a realistic calm range.
-        calibrated = 0.75 * (_clamp01((raw - 0.50) / 0.50) ** 1.6)
+        calibrated = _clamp01((raw - 0.35) / 0.55)
         modifier = EMOTION_STRESS_MODIFIERS.get(emotion, 0.0)
         conf = _clamp01(float(emotion_conf))
         return _clamp01(calibrated + modifier * conf)
 
     def compute_hr_score(self, hr_bpm):
-        """Maps Heart Rate (BPM) to a [0, 1] arousal score, or None if unavailable."""
+        """
+        Maps Heart Rate (BPM) to [0, 1] using both personal resting-baseline delta
+        (primary) and absolute BPM arousal (secondary).
+        """
         if not _is_valid_number(hr_bpm):
             return None
-        span = max(self.hr_stress_bpm - self.hr_calm_bpm, 1e-6)
-        return _clamp01((float(hr_bpm) - self.hr_calm_bpm) / span)
+        hr = float(hr_bpm)
+        abs_span = max(self.hr_abs_stress_bpm - self.hr_abs_calm_bpm, 1e-6)
+        abs_score = _clamp01((hr - self.hr_abs_calm_bpm) / abs_span)
 
-    def compute_bvp_hrv_score(self, hrv, hr_bpm=None):
+        if self.hr_baseline is not None:
+            delta_hr = hr - self.hr_baseline
+            delta_score = _clamp01(delta_hr / max(self.hr_delta_scale_bpm, 1e-6))
+            return 0.80 * delta_score + 0.20 * abs_score
+        return abs_score
+
+    def compute_bvp_hrv_score(self, hrv, hr_score=None):
         """
-        Maps BVP-derived HRV (RMSSD, LF/HF) to a [0, 1] stress score, or None.
-        Guards against steady resting webcam pulses (low RMSSD at calm HR) being
-        misclassified as high stress.
+        Maps BVP-derived HRV (RMSSD drop vs baseline, absolute RMSSD, LF/HF)
+        to a [0, 1] sympathetic stress score.
         """
         if not isinstance(hrv, dict) or not hrv:
             return None
@@ -108,12 +139,17 @@ class StressFusionEngine:
 
         rmssd_score = None
         if _is_valid_number(rmssd):
-            span = max(self.rmssd_calm_ms - self.rmssd_stress_ms, 1e-6)
-            rmssd_score = _clamp01((self.rmssd_calm_ms - float(rmssd)) / span)
-            # A steady resting pulse (<88 BPM) naturally has regular beats in 30Hz rPPG;
-            # cap low-RMSSD penalty unless heart rate itself shows sympathetic arousal.
-            if _is_valid_number(hr_bpm) and float(hr_bpm) < 88.0:
-                rmssd_score = min(rmssd_score, 0.20)
+            rmssd_val = float(rmssd)
+            abs_span = max(self.rmssd_calm_ms - self.rmssd_stress_ms, 1e-6)
+            abs_rmssd = _clamp01((self.rmssd_calm_ms - rmssd_val) / abs_span)
+            # Without elevated HR delta, steady 30Hz resting pulses often yield small
+            # absolute RMSSD; rely primarily on drop vs personal baseline.
+            if self.rmssd_baseline is not None:
+                drop_scale = max(self.rmssd_baseline * 0.40, 6.0)
+                delta_rmssd = _clamp01((self.rmssd_baseline - rmssd_val) / drop_scale)
+                rmssd_score = 0.75 * delta_rmssd + 0.25 * abs_rmssd
+            else:
+                rmssd_score = abs_rmssd * (0.40 if (hr_score is not None and hr_score < 0.25) else 1.0)
 
         lf_hf_score = None
         if _is_valid_number(lf_hf):
@@ -127,10 +163,7 @@ class StressFusionEngine:
             return lf_hf_score
 
         if _is_valid_number(sdnn):
-            sdnn_score = _clamp01((50.0 - float(sdnn)) / 35.0)
-            if _is_valid_number(hr_bpm) and float(hr_bpm) < 88.0:
-                sdnn_score = min(sdnn_score, 0.20)
-            return sdnn_score
+            return _clamp01((45.0 - float(sdnn)) / 30.0) * 0.5
         return None
 
     def fuse(self, facial_stress_prob, emotion="Neutral", emotion_conf=0.0, hr_bpm=None, hrv=None, sqi=None):
@@ -147,10 +180,13 @@ class StressFusionEngine:
 
         sqi_ok = (not _is_valid_number(sqi)) or (float(sqi) >= self.min_sqi_threshold)
         sqi_factor = _clamp01(float(sqi)) if _is_valid_number(sqi) else 1.0
-        phys_quality = max(0.45, sqi_factor)
+        phys_quality = max(0.80, sqi_factor)
+
+        if sqi_ok:
+            self._update_baselines(hr_bpm=hr_bpm, hrv=hrv)
 
         hr_score = self.compute_hr_score(hr_bpm) if sqi_ok else None
-        bvp_hrv_score = self.compute_bvp_hrv_score(hrv, hr_bpm=hr_bpm) if sqi_ok else None
+        bvp_hrv_score = self.compute_bvp_hrv_score(hrv, hr_score=hr_score) if sqi_ok else None
 
         weighted_sum = self.facial_weight * facial_score
         total_weight = self.facial_weight
@@ -169,13 +205,6 @@ class StressFusionEngine:
             active_count += 1
 
         raw_combined = _clamp01(weighted_sum / max(total_weight, 1e-6))
-
-        # Physiological confirmation guard:
-        # When heart rate and BVP/HRV both indicate calm physiology, prevent an
-        # uncalibrated facial score from triggering STRESSED on its own.
-        if hr_score is not None and hr_score < 0.20:
-            if bvp_hrv_score is None or bvp_hrv_score < 0.35:
-                raw_combined = min(raw_combined, 0.45)
 
         self._score_buffer.append(raw_combined)
         combined_score = float(np.mean(self._score_buffer))
