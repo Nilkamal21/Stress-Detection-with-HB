@@ -165,7 +165,7 @@ class RealtimeTemporalStressPipeline:
         self.rppg_model = rppg.Model(rppg_model_name)
         self.rppg_model.__enter__()
         self._rppg_active = True
-        self._last_rppg_query_ts = 0.0
+        self._last_rppg_query_ts = None
         self.latest_hr_bpm = None
         self.latest_sqi = None
         self.latest_hrv = {}
@@ -202,6 +202,24 @@ class RealtimeTemporalStressPipeline:
                 self.rppg_model.__exit__(None, None, None)
             finally:
                 self._rppg_active = False
+
+    def reset(self):
+        """Resets all rolling buffers and open-rppg state between subjects/videos."""
+        self.close()
+        self.feature_buffer.clear()
+        self.macro_feature_buffer.clear()
+        self.smooth_buffer.clear()
+        self.hr_smooth_buffer.clear()
+        self.bvp_history.clear()
+        self._last_facial_sample_ts = 0.0
+        self._last_rppg_query_ts = None
+        self.latest_hr_bpm = None
+        self.latest_sqi = None
+        self.latest_hrv = {}
+        self.fusion_engine.reset()
+        self.rppg_model = rppg.Model(self.rppg_model_name)
+        self.rppg_model.__enter__()
+        self._rppg_active = True
 
     def detect_face(self, frame_bgr):
         """Detects the primary face bounding box (x, y, w, h) via MediaPipe or crop heuristic."""
@@ -272,18 +290,20 @@ class RealtimeTemporalStressPipeline:
         except Exception:
             return {}
 
-    def process_frame(self, frame_bgr):
+    def process_frame(self, frame_bgr, frame_timestamp=None, draw_hud=True):
         """
-        Executes real-time multi-task inference on a single incoming frame:
-        Updates sliding buffer, runs models, and overlays heads-up display.
+        Executes real-time or offline video-stream inference on a single frame:
+        Updates sliding buffer, runs facial & open-rppg models, fuses all 3 signals,
+        and optionally overlays the heads-up display.
         """
-        t0 = time.time()
+        wall_t0 = time.time()
+        t_stream = float(frame_timestamp) if frame_timestamp is not None else wall_t0
         h, w = frame_bgr.shape[:2]
 
         # 0. Feed frame to open-rppg (expects RGB uint8)
         if self._rppg_active:
             frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            self.rppg_model.update_frame(frame_rgb, ts=t0)
+            self.rppg_model.update_frame(frame_rgb, ts=t_stream)
 
         # 1. Detect & Crop Face
         (x, y, fw, fh), face_detected = self.detect_face(frame_bgr)
@@ -310,8 +330,8 @@ class RealtimeTemporalStressPipeline:
 
         # 3. Update Rolling Feature Buffers at ~6 FPS (matches Phase 3 training cadence)
         feat_cpu = feat.squeeze(0).cpu()
-        if len(self.feature_buffer) == 0 or (t0 - self._last_facial_sample_ts >= self._facial_sample_interval):
-            self._last_facial_sample_ts = t0
+        if len(self.feature_buffer) == 0 or (t_stream - self._last_facial_sample_ts >= self._facial_sample_interval):
+            self._last_facial_sample_ts = t_stream
             self.feature_buffer.append(feat_cpu)
             self.macro_feature_buffer.append(feat_cpu)
 
@@ -338,33 +358,43 @@ class RealtimeTemporalStressPipeline:
         self.smooth_buffer.append(raw_stress)
         smoothed_stress = float(np.mean(self.smooth_buffer))
 
-        if self._rppg_active and self.rppg_model.has_signal and (t0 - self._last_rppg_query_ts >= 0.5):
-            self._last_rppg_query_ts = t0
-            # Query HR & SQI without HRV first so HeartPy spline errors never wipe out HR/SQI.
-            rppg_res = self.rppg_model.hr(start=-15, end=None, return_hrv=False)
-            if rppg_res is not None:
-                sqi_val = rppg_res.get("SQI")
-                if sqi_val is not None and np.isfinite(sqi_val):
-                    self.latest_sqi = float(sqi_val)
-                self._update_hr_robust(rppg_res.get("hr"), self.latest_sqi)
+        if self._last_rppg_query_ts is None:
+            self._last_rppg_query_ts = t_stream
 
-            bvp_wave, _ = self.rppg_model.bvp(start=-15, end=None)
-            if len(bvp_wave) > 0:
-                self.bvp_history.clear()
-                self.bvp_history.extend([float(v) for v in bvp_wave[-80:]])
+        if self._rppg_active and (t_stream - self._last_rppg_query_ts >= 0.5):
+            # In offline video evaluation, allow open-rppg worker thread to catch up briefly.
+            if frame_timestamp is not None:
+                wait_deadline = time.time() + 0.25
+                while self.rppg_model.n_frame > self.rppg_model.n_signal + 15 and time.time() < wait_deadline:
+                    time.sleep(0.01)
 
-            # Prefer open-rppg HRV when SQI > 0.5, otherwise fall back to BVP peak HRV.
-            hrv_val = {}
-            if self.latest_sqi is not None and self.latest_sqi > 0.5:
-                hrv_res = self.rppg_model.hr(start=-15, end=None, return_hrv=True)
-                if hrv_res and isinstance(hrv_res.get("hrv"), dict):
-                    hrv_val = hrv_res["hrv"]
-            if not hrv_val and len(bvp_wave) >= 90:
-                hrv_val = self._estimate_hrv_from_bvp(bvp_wave, fs=float(getattr(self.rppg_model, "fps", 30.0)))
-            if hrv_val:
-                self.latest_hrv = hrv_val
+            if self.rppg_model.has_signal:
+                self._last_rppg_query_ts = t_stream
+                # Query HR & SQI without HRV first so HeartPy spline errors never wipe out HR/SQI.
+                rppg_res = self.rppg_model.hr(start=-15, end=None, return_hrv=False)
+                if rppg_res is not None:
+                    sqi_val = rppg_res.get("SQI")
+                    if sqi_val is not None and np.isfinite(sqi_val):
+                        self.latest_sqi = float(sqi_val)
+                    self._update_hr_robust(rppg_res.get("hr"), self.latest_sqi)
 
-        latency_ms = (time.time() - t0) * 1000.0
+                bvp_wave, _ = self.rppg_model.bvp(start=-15, end=None)
+                if len(bvp_wave) > 0:
+                    self.bvp_history.clear()
+                    self.bvp_history.extend([float(v) for v in bvp_wave[-80:]])
+
+                # Prefer open-rppg HRV when SQI > 0.5, otherwise fall back to BVP peak HRV.
+                hrv_val = {}
+                if self.latest_sqi is not None and self.latest_sqi > 0.5:
+                    hrv_res = self.rppg_model.hr(start=-15, end=None, return_hrv=True)
+                    if hrv_res and isinstance(hrv_res.get("hrv"), dict):
+                        hrv_val = hrv_res["hrv"]
+                if not hrv_val and len(bvp_wave) >= 90:
+                    hrv_val = self._estimate_hrv_from_bvp(bvp_wave, fs=float(getattr(self.rppg_model, "fps", 30.0)))
+                if hrv_val:
+                    self.latest_hrv = hrv_val
+
+        latency_ms = (time.time() - wall_t0) * 1000.0
 
         # 5b. 3-Input Multimodal Stress Fusion (Facial + HB + BVP/HRV)
         fusion = self.fusion_engine.fuse(
@@ -377,19 +407,21 @@ class RealtimeTemporalStressPipeline:
         )
 
         # 6. Render Heads-Up Display (HUD)
-        annotated_frame = self.render_hud(
-            frame_bgr=frame_bgr,
-            bbox=(x1, y1, x2 - x1, y2 - y1),
-            emotion=emotion_name,
-            emotion_conf=emotion_conf,
-            facial_stress_prob=smoothed_stress,
-            fusion=fusion,
-            heart_rate=self.latest_hr_bpm,
-            sqi=self.latest_sqi,
-            hrv=self.latest_hrv,
-            latency_ms=latency_ms,
-            face_detected=face_detected
-        )
+        annotated_frame = None
+        if draw_hud:
+            annotated_frame = self.render_hud(
+                frame_bgr=frame_bgr,
+                bbox=(x1, y1, x2 - x1, y2 - y1),
+                emotion=emotion_name,
+                emotion_conf=emotion_conf,
+                facial_stress_prob=smoothed_stress,
+                fusion=fusion,
+                heart_rate=self.latest_hr_bpm,
+                sqi=self.latest_sqi,
+                hrv=self.latest_hrv,
+                latency_ms=latency_ms,
+                face_detected=face_detected
+            )
 
         return annotated_frame, {
             "verdict": fusion["verdict"],

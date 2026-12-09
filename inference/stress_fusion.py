@@ -69,6 +69,10 @@ class StressFusionEngine:
         self.min_sqi_threshold = min_sqi_threshold
         self._score_buffer = deque(maxlen=max(1, int(smooth_k)))
 
+    def reset(self):
+        """Clears the rolling fusion score buffer between videos/subjects."""
+        self._score_buffer.clear()
+
     def compute_facial_score(self, facial_stress_prob, emotion="Neutral", emotion_conf=0.0):
         """
         Calibrates the raw facial temporal probability (which fires high on
