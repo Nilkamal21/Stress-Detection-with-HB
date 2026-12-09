@@ -190,6 +190,7 @@ def evaluate_subject_video(
     pipeline.reset()
     rows = []
     next_eval_t = warmup_seconds
+    next_log_t = 15.0
     frame_idx = 0
 
     try:
@@ -200,6 +201,15 @@ def evaluate_subject_video(
 
             t_sec = frame_idx / fps
             _, telemetry = pipeline.process_frame(frame_bgr, frame_timestamp=t_sec, draw_hud=False)
+
+            if t_sec >= next_log_t:
+                next_log_t += 15.0
+                hr_disp = f"{telemetry['heart_rate_bpm']:.1f}" if telemetry["heart_rate_bpm"] is not None else "buf"
+                print(
+                    f"    t={t_sec:4.1f}s/{duration_sec:4.1f}s | {telemetry['verdict']} ({telemetry['combined_stress_prob']*100:.1f}%) | "
+                    f"HR={hr_disp} | {telemetry['mode_label']}",
+                    flush=True,
+                )
 
             if t_sec >= next_eval_t:
                 next_eval_t += eval_interval

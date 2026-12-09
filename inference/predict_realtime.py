@@ -17,6 +17,7 @@ import os
 import sys
 import time
 import json
+import logging
 import argparse
 from collections import deque
 import numpy as np
@@ -26,6 +27,8 @@ from torchvision import transforms
 from scipy.interpolate import CubicSpline
 from scipy.signal import find_peaks
 import rppg
+
+logging.getLogger("open-rppg").setLevel(logging.ERROR)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
@@ -362,10 +365,10 @@ class RealtimeTemporalStressPipeline:
             self._last_rppg_query_ts = t_stream
 
         if self._rppg_active and (t_stream - self._last_rppg_query_ts >= 0.5):
-            # In offline video evaluation, allow open-rppg worker thread to catch up briefly.
+            # In offline video evaluation, allow open-rppg worker thread to catch up to video time.
             if frame_timestamp is not None:
-                wait_deadline = time.time() + 0.25
-                while self.rppg_model.n_frame > self.rppg_model.n_signal + 15 and time.time() < wait_deadline:
+                wait_deadline = time.time() + 0.5
+                while self.rppg_model.now < (t_stream - 0.35) and time.time() < wait_deadline:
                     time.sleep(0.01)
 
             if self.rppg_model.has_signal:
