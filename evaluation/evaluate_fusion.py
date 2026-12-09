@@ -167,11 +167,12 @@ def plot_confusion_matrix(cm, output_path, title, normalize=False):
     plt.close()
 
 
-def _iter_video_frames(video_path, backend="pyav"):
+def _iter_video_frames(video_path, backend="pyav", max_seconds=None):
     """
     Yields (t_sec, duration_sec, frame_bgr) using PyAV (avoids Linux FFmpeg
     shared-library conflicts between OpenCV and open-rppg's PyAV) or OpenCV.
     """
+    limit_sec = float(max_seconds) if (max_seconds is not None and float(max_seconds) > 0) else None
     if backend == "pyav":
         try:
             import av
@@ -191,6 +192,8 @@ def _iter_video_frames(video_path, backend="pyav"):
             try:
                 for idx, frame in enumerate(container.decode(stream)):
                     t_sec = float(frame.time) if frame.time is not None else (idx / fps)
+                    if limit_sec is not None and t_sec > limit_sec:
+                        break
                     img_bgr = frame.to_ndarray(format="bgr24")
                     rot = (-frame.rotation) % 360 if getattr(frame, "rotation", 0) else 0
                     if rot == 90:
@@ -220,7 +223,10 @@ def _iter_video_frames(video_path, backend="pyav"):
             ret, frame_bgr = cap.read()
             if not ret or frame_bgr is None:
                 break
-            yield idx / fps, duration_sec, frame_bgr
+            t_sec = idx / fps
+            if limit_sec is not None and t_sec > limit_sec:
+                break
+            yield t_sec, duration_sec, frame_bgr
             idx += 1
     finally:
         cap.release()

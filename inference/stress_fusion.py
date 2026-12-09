@@ -76,13 +76,14 @@ class StressFusionEngine:
         self.hr_baseline = None
         self.rmssd_baseline = None
 
-    def reset(self):
-        """Clears rolling fusion buffers and personal baseline between videos/subjects."""
+    def reset(self, keep_baseline=False):
+        """Clears rolling fusion buffers (and optionally keeps personal resting baseline)."""
         self._score_buffer.clear()
-        self._hr_baseline_samples.clear()
-        self._rmssd_baseline_samples.clear()
-        self.hr_baseline = None
-        self.rmssd_baseline = None
+        if not keep_baseline:
+            self._hr_baseline_samples.clear()
+            self._rmssd_baseline_samples.clear()
+            self.hr_baseline = None
+            self.rmssd_baseline = None
 
     def _update_baselines(self, hr_bpm=None, hrv=None):
         """Captures an adaptive personal resting baseline during the initial calm window."""

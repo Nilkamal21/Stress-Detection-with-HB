@@ -211,7 +211,7 @@ class RealtimeTemporalStressPipeline:
             finally:
                 self._rppg_active = False
 
-    def reset(self):
+    def reset(self, keep_baseline=False):
         """Resets all rolling buffers and open-rppg state between subjects/videos."""
         self.feature_buffer.clear()
         self.macro_feature_buffer.clear()
@@ -223,7 +223,7 @@ class RealtimeTemporalStressPipeline:
         self.latest_hr_bpm = None
         self.latest_sqi = None
         self.latest_hrv = {}
-        self.fusion_engine.reset()
+        self.fusion_engine.reset(keep_baseline=keep_baseline)
         if self._has_processed_frames:
             self.close()
             self.rppg_model = rppg.Model(self.rppg_model_name)
