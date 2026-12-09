@@ -47,9 +47,11 @@ class RealtimeTemporalStressPipeline:
     Maintains a rolling temporal buffer of 10 frames for facial stress (untouched)
     and uses open-rppg for Heart Rate (BPM), HRV, and BVP waveform extraction.
     """
-    def __init__(self, window_size=10, smooth_k=3, device=None, rppg_model_name="FacePhys.rlap"):
+    def __init__(self, window_size=10, smooth_k=3, device=None, rppg_model_name="FacePhys.rlap", use_mediapipe=True):
         self.window_size = window_size
         self.smooth_k = smooth_k
+        self.use_mediapipe = use_mediapipe
+        self._has_processed_frames = False
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         # 1. Feature Extractor (Phase 2 Model)
@@ -181,14 +183,17 @@ class RealtimeTemporalStressPipeline:
             transforms.Normalize(mean=config.IMAGENET_MEAN, std=config.IMAGENET_STD)
         ])
 
-        # 5. Face Detector (MediaPipe BlazeFace with robust fallback)
-        try:
-            from preprocessing.mediapipe_face_detector import MediaPipeFaceDetector
-            self.detector = MediaPipeFaceDetector()
-            print("[Face Detector] MediaPipe BlazeFace initialized successfully.")
-        except Exception as e:
-            print(f"[Face Detector] MediaPipe unavailable ({e}), using center-face tracker.")
-            self.detector = None
+        # 5. Face Detector (MediaPipe BlazeFace with open-rppg box / center-face fallback)
+        self.detector = None
+        if self.use_mediapipe:
+            try:
+                from preprocessing.mediapipe_face_detector import MediaPipeFaceDetector
+                self.detector = MediaPipeFaceDetector()
+                print("[Face Detector] MediaPipe BlazeFace initialized successfully.")
+            except Exception as e:
+                print(f"[Face Detector] MediaPipe unavailable ({e}), using fallback tracker.")
+        else:
+            print("[Face Detector] MediaPipe disabled; using open-rppg/center-face tracker.")
 
         print(f"[Pipeline] Initialized on {self.device} (Buffer={window_size}, SmoothK={smooth_k})")
 
@@ -208,7 +213,6 @@ class RealtimeTemporalStressPipeline:
 
     def reset(self):
         """Resets all rolling buffers and open-rppg state between subjects/videos."""
-        self.close()
         self.feature_buffer.clear()
         self.macro_feature_buffer.clear()
         self.smooth_buffer.clear()
@@ -220,9 +224,12 @@ class RealtimeTemporalStressPipeline:
         self.latest_sqi = None
         self.latest_hrv = {}
         self.fusion_engine.reset()
-        self.rppg_model = rppg.Model(self.rppg_model_name)
-        self.rppg_model.__enter__()
-        self._rppg_active = True
+        if self._has_processed_frames:
+            self.close()
+            self.rppg_model = rppg.Model(self.rppg_model_name)
+            self.rppg_model.__enter__()
+            self._rppg_active = True
+            self._has_processed_frames = False
 
     def detect_face(self, frame_bgr):
         """Detects the primary face bounding box (x, y, w, h) via MediaPipe or crop heuristic."""
@@ -238,6 +245,17 @@ class RealtimeTemporalStressPipeline:
                 if best is not None:
                     bx, by, bw, bh = best["box"]
                     return (max(0, bx), max(0, by), bw, bh), True
+            except Exception:
+                pass
+
+        # Fallback 1: reuse open-rppg's ONNX BlazeFace tracked box if available
+        if getattr(self, "_rppg_active", False) and getattr(self.rppg_model, "box", None) is not None:
+            try:
+                box = self.rppg_model.box  # shape ((y1, y2), (x1, x2))
+                y1_b, y2_b = int(box[0][0]), int(box[0][1])
+                x1_b, x2_b = int(box[1][0]), int(box[1][1])
+                if (x2_b - x1_b) > 20 and (y2_b - y1_b) > 20:
+                    return (max(0, x1_b), max(0, y1_b), x2_b - x1_b, y2_b - y1_b), True
             except Exception:
                 pass
 
@@ -301,6 +319,7 @@ class RealtimeTemporalStressPipeline:
         """
         wall_t0 = time.time()
         t_stream = float(frame_timestamp) if frame_timestamp is not None else wall_t0
+        self._has_processed_frames = True
         h, w = frame_bgr.shape[:2]
 
         # 0. Feed frame to open-rppg (expects RGB uint8)

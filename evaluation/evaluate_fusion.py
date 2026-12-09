@@ -15,12 +15,15 @@ import os
 import re
 import sys
 import json
+import faulthandler
 import argparse
 import numpy as np
 import pandas as pd
 import cv2
 import matplotlib.pyplot as plt
 import seaborn as sns
+
+faulthandler.enable()
 from sklearn.metrics import (
     accuracy_score,
     confusion_matrix,
@@ -164,6 +167,65 @@ def plot_confusion_matrix(cm, output_path, title, normalize=False):
     plt.close()
 
 
+def _iter_video_frames(video_path, backend="pyav"):
+    """
+    Yields (t_sec, duration_sec, frame_bgr) using PyAV (avoids Linux FFmpeg
+    shared-library conflicts between OpenCV and open-rppg's PyAV) or OpenCV.
+    """
+    if backend == "pyav":
+        try:
+            import av
+            container = av.open(video_path)
+            stream = container.streams.video[0]
+            stream.thread_type = "AUTO"
+            fps = float(stream.average_rate) if stream.average_rate else 30.0
+            if not np.isfinite(fps) or fps <= 1.0:
+                fps = 30.0
+            if stream.duration and stream.time_base:
+                duration_sec = float(stream.duration * stream.time_base)
+            elif stream.frames:
+                duration_sec = float(stream.frames) / fps
+            else:
+                duration_sec = 0.0
+
+            try:
+                for idx, frame in enumerate(container.decode(stream)):
+                    t_sec = float(frame.time) if frame.time is not None else (idx / fps)
+                    img_bgr = frame.to_ndarray(format="bgr24")
+                    rot = (-frame.rotation) % 360 if getattr(frame, "rotation", 0) else 0
+                    if rot == 90:
+                        img_bgr = cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)
+                    elif rot == 180:
+                        img_bgr = cv2.rotate(img_bgr, cv2.ROTATE_180)
+                    elif rot == 270:
+                        img_bgr = cv2.rotate(img_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                    yield t_sec, duration_sec, img_bgr
+            finally:
+                container.close()
+            return
+        except ImportError:
+            pass
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video: {video_path}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    if not np.isfinite(fps) or fps <= 1.0:
+        fps = 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    duration_sec = total_frames / fps if total_frames > 0 else 0.0
+    idx = 0
+    try:
+        while True:
+            ret, frame_bgr = cap.read()
+            if not ret or frame_bgr is None:
+                break
+            yield idx / fps, duration_sec, frame_bgr
+            idx += 1
+    finally:
+        cap.release()
+
+
 def evaluate_subject_video(
     pipeline,
     subject_info,
@@ -171,87 +233,67 @@ def evaluate_subject_video(
     warmup_seconds=5.0,
     eval_interval=0.5,
     facial_threshold=0.60,
+    video_backend="pyav",
 ):
     """Runs the 3-signal pipeline across one raw video and returns sample rows."""
     subj_id = subject_info["subject_id"]
     video_path = subject_info["video_path"]
     gt_hr_arr, gt_ts_arr = parse_ubfc_gt_hr(subject_info["gt_path"])
 
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"Failed to open video: {video_path}")
-
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-    if not np.isfinite(fps) or fps <= 1.0:
-        fps = 30.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    duration_sec = total_frames / fps if total_frames > 0 else 0.0
-
     pipeline.reset()
     rows = []
     next_eval_t = warmup_seconds
     next_log_t = 15.0
-    frame_idx = 0
 
-    try:
-        while True:
-            ret, frame_bgr = cap.read()
-            if not ret or frame_bgr is None:
-                break
+    for t_sec, duration_sec, frame_bgr in _iter_video_frames(video_path, backend=video_backend):
+        _, telemetry = pipeline.process_frame(frame_bgr, frame_timestamp=t_sec, draw_hud=False)
 
-            t_sec = frame_idx / fps
-            _, telemetry = pipeline.process_frame(frame_bgr, frame_timestamp=t_sec, draw_hud=False)
+        if t_sec >= next_log_t:
+            next_log_t += 15.0
+            hr_disp = f"{telemetry['heart_rate_bpm']:.1f}" if telemetry["heart_rate_bpm"] is not None else "buf"
+            print(
+                f"    t={t_sec:4.1f}s/{duration_sec:4.1f}s | {telemetry['verdict']} ({telemetry['combined_stress_prob']*100:.1f}%) | "
+                f"HR={hr_disp} | {telemetry['mode_label']}",
+                flush=True,
+            )
 
-            if t_sec >= next_log_t:
-                next_log_t += 15.0
-                hr_disp = f"{telemetry['heart_rate_bpm']:.1f}" if telemetry["heart_rate_bpm"] is not None else "buf"
-                print(
-                    f"    t={t_sec:4.1f}s/{duration_sec:4.1f}s | {telemetry['verdict']} ({telemetry['combined_stress_prob']*100:.1f}%) | "
-                    f"HR={hr_disp} | {telemetry['mode_label']}",
-                    flush=True,
-                )
+        if t_sec >= next_eval_t:
+            next_eval_t += eval_interval
+            true_label = 0 if t_sec <= baseline_seconds else 1
+            true_state = "NOT STRESSED" if true_label == 0 else "STRESSED"
+            pred_label = 1 if telemetry["is_stressed"] else 0
+            facial_prob = float(telemetry["facial_stress_prob"])
+            facial_only_label = 1 if facial_prob >= facial_threshold else 0
 
-            if t_sec >= next_eval_t:
-                next_eval_t += eval_interval
-                true_label = 0 if t_sec <= baseline_seconds else 1
-                true_state = "NOT STRESSED" if true_label == 0 else "STRESSED"
-                pred_label = 1 if telemetry["is_stressed"] else 0
-                facial_prob = float(telemetry["facial_stress_prob"])
-                facial_only_label = 1 if facial_prob >= facial_threshold else 0
+            gt_hr_val = None
+            if gt_hr_arr is not None and len(gt_hr_arr) > 0:
+                if gt_ts_arr is not None and len(gt_ts_arr) == len(gt_hr_arr):
+                    gt_hr_val = float(np.interp(t_sec, gt_ts_arr - gt_ts_arr[0], gt_hr_arr))
+                elif duration_sec > 0:
+                    t_grid = np.linspace(0.0, duration_sec, len(gt_hr_arr))
+                    gt_hr_val = float(np.interp(t_sec, t_grid, gt_hr_arr))
 
-                gt_hr_val = None
-                if gt_hr_arr is not None and len(gt_hr_arr) > 0:
-                    if gt_ts_arr is not None and len(gt_ts_arr) == len(gt_hr_arr):
-                        gt_hr_val = float(np.interp(t_sec, gt_ts_arr - gt_ts_arr[0], gt_hr_arr))
-                    elif duration_sec > 0:
-                        t_grid = np.linspace(0.0, duration_sec, len(gt_hr_arr))
-                        gt_hr_val = float(np.interp(t_sec, t_grid, gt_hr_arr))
-
-                hrv_dict = telemetry.get("hrv") or {}
-                rows.append({
-                    "subject_id": subj_id,
-                    "time_sec": round(t_sec, 2),
-                    "true_label": true_label,
-                    "true_state": true_state,
-                    "pred_label": pred_label,
-                    "verdict": telemetry["verdict"],
-                    "combined_stress_prob": round(float(telemetry["combined_stress_prob"]), 4),
-                    "facial_only_label": facial_only_label,
-                    "facial_only_prob": round(facial_prob, 4),
-                    "emotion": telemetry["emotion"],
-                    "emotion_conf": round(float(telemetry["emotion_conf"]), 4),
-                    "facial_score": round(float(telemetry["facial_score"]), 4),
-                    "heart_rate_bpm": round(float(telemetry["heart_rate_bpm"]), 2) if telemetry["heart_rate_bpm"] is not None else None,
-                    "gt_hr_bpm": round(gt_hr_val, 2) if gt_hr_val is not None else None,
-                    "sqi": round(float(telemetry["sqi"]), 4) if telemetry["sqi"] is not None else None,
-                    "rmssd": round(float(hrv_dict["rmssd"]), 2) if isinstance(hrv_dict, dict) and hrv_dict.get("rmssd") is not None else None,
-                    "mode_label": telemetry["mode_label"],
-                    "active_signals_count": int(telemetry["active_signals_count"]),
-                })
-
-            frame_idx += 1
-    finally:
-        cap.release()
+            hrv_dict = telemetry.get("hrv") or {}
+            rows.append({
+                "subject_id": subj_id,
+                "time_sec": round(t_sec, 2),
+                "true_label": true_label,
+                "true_state": true_state,
+                "pred_label": pred_label,
+                "verdict": telemetry["verdict"],
+                "combined_stress_prob": round(float(telemetry["combined_stress_prob"]), 4),
+                "facial_only_label": facial_only_label,
+                "facial_only_prob": round(facial_prob, 4),
+                "emotion": telemetry["emotion"],
+                "emotion_conf": round(float(telemetry["emotion_conf"]), 4),
+                "facial_score": round(float(telemetry["facial_score"]), 4),
+                "heart_rate_bpm": round(float(telemetry["heart_rate_bpm"]), 2) if telemetry["heart_rate_bpm"] is not None else None,
+                "gt_hr_bpm": round(gt_hr_val, 2) if gt_hr_val is not None else None,
+                "sqi": round(float(telemetry["sqi"]), 4) if telemetry["sqi"] is not None else None,
+                "rmssd": round(float(hrv_dict["rmssd"]), 2) if isinstance(hrv_dict, dict) and hrv_dict.get("rmssd") is not None else None,
+                "mode_label": telemetry["mode_label"],
+                "active_signals_count": int(telemetry["active_signals_count"]),
+            })
 
     return rows
 
@@ -368,6 +410,8 @@ def run_fusion_evaluation(
     eval_interval=0.5,
     facial_threshold=0.60,
     write_result_md=True,
+    use_mediapipe=False,
+    video_backend="pyav",
 ):
     print("=" * 72)
     print("  3-Signal Stress Fusion Evaluation (Facial + open-rppg HB + BVP/HRV)")
@@ -393,7 +437,7 @@ def run_fusion_evaluation(
 
     print(f"[Dataset] Found {len(discovered)} subject video(s): {[d['subject_id'] for d in discovered]}")
 
-    pipeline = RealtimeTemporalStressPipeline(window_size=10, smooth_k=3)
+    pipeline = RealtimeTemporalStressPipeline(window_size=10, smooth_k=3, use_mediapipe=use_mediapipe)
     all_rows = []
     subject_summaries = []
 
@@ -407,6 +451,7 @@ def run_fusion_evaluation(
                 warmup_seconds=warmup_seconds,
                 eval_interval=eval_interval,
                 facial_threshold=facial_threshold,
+                video_backend=video_backend,
             )
             if not rows:
                 print(f"  [WARN] No evaluation samples produced for {subj['subject_id']}.")
@@ -562,6 +607,8 @@ def parse_args():
     parser.add_argument("--eval_interval", type=float, default=0.5, help="Evaluation sampling interval in seconds")
     parser.add_argument("--facial_threshold", type=float, default=0.60, help="Facial-only baseline comparison threshold")
     parser.add_argument("--no_result_md", action="store_true", help="Skip generating result.md at repo root")
+    parser.add_argument("--use_mediapipe", action="store_true", help="Enable MediaPipe face detector (default uses open-rppg BlazeFace/center crop)")
+    parser.add_argument("--video_backend", type=str, default="pyav", choices=["pyav", "cv2"], help="Video decoding backend")
     return parser.parse_args()
 
 
@@ -576,4 +623,6 @@ if __name__ == "__main__":
         eval_interval=args.eval_interval,
         facial_threshold=args.facial_threshold,
         write_result_md=not args.no_result_md,
+        use_mediapipe=args.use_mediapipe,
+        video_backend=args.video_backend,
     )
