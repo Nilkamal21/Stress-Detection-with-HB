@@ -46,17 +46,17 @@ class StressFusionEngine:
 
     def __init__(
         self,
-        facial_weight=0.38,
-        hr_weight=0.37,
+        facial_weight=0.30,
+        hr_weight=0.45,
         bvp_hrv_weight=0.25,
         decision_threshold=0.45,
-        hr_delta_scale_bpm=12.0,
-        hr_abs_calm_bpm=85.0,
-        hr_abs_stress_bpm=115.0,
+        hr_delta_scale_bpm=10.0,
+        hr_abs_calm_bpm=75.0,
+        hr_abs_stress_bpm=108.0,
         rmssd_calm_ms=42.0,
         rmssd_stress_ms=15.0,
-        baseline_samples_needed=12,
-        min_sqi_threshold=0.15,
+        baseline_samples_needed=40,
+        min_sqi_threshold=0.08,
         smooth_k=3,
     ):
         self.facial_weight = facial_weight
@@ -75,6 +75,7 @@ class StressFusionEngine:
         self._rmssd_baseline_samples = []
         self.hr_baseline = None
         self.rmssd_baseline = None
+        self.baseline_locked = False
 
     def reset(self, keep_baseline=False):
         """Clears rolling fusion buffers (and optionally keeps personal resting baseline)."""
@@ -84,19 +85,31 @@ class StressFusionEngine:
             self._rmssd_baseline_samples.clear()
             self.hr_baseline = None
             self.rmssd_baseline = None
+            self.baseline_locked = False
+
+    def set_resting_baseline(self, hr_baseline=None, rmssd_baseline=None, lock=True):
+        """Explicitly sets and optionally locks calibrated resting HR / RMSSD baselines."""
+        if _is_valid_number(hr_baseline):
+            self.hr_baseline = float(hr_baseline)
+        if _is_valid_number(rmssd_baseline):
+            self.rmssd_baseline = float(rmssd_baseline)
+        self.baseline_locked = bool(lock)
 
     def _update_baselines(self, hr_bpm=None, hrv=None):
         """Captures an adaptive personal resting baseline during the initial calm window."""
+        if self.baseline_locked:
+            return
+
         if _is_valid_number(hr_bpm) and len(self._hr_baseline_samples) < self.baseline_samples_needed:
             self._hr_baseline_samples.append(float(hr_bpm))
             if len(self._hr_baseline_samples) >= 4:
-                self.hr_baseline = float(np.percentile(self._hr_baseline_samples, 25))
+                self.hr_baseline = float(np.percentile(self._hr_baseline_samples, 35))
 
         if isinstance(hrv, dict) and _is_valid_number(hrv.get("rmssd")):
             if len(self._rmssd_baseline_samples) < self.baseline_samples_needed:
                 self._rmssd_baseline_samples.append(float(hrv["rmssd"]))
                 if len(self._rmssd_baseline_samples) >= 4:
-                    self.rmssd_baseline = float(np.percentile(self._rmssd_baseline_samples, 75))
+                    self.rmssd_baseline = float(np.percentile(self._rmssd_baseline_samples, 65))
 
     def compute_facial_score(self, facial_stress_prob, emotion="Neutral", emotion_conf=0.0):
         """
@@ -123,7 +136,7 @@ class StressFusionEngine:
         if self.hr_baseline is not None:
             delta_hr = hr - self.hr_baseline
             delta_score = _clamp01(delta_hr / max(self.hr_delta_scale_bpm, 1e-6))
-            return 0.65 * delta_score + 0.35 * abs_score
+            return 0.80 * delta_score + 0.20 * abs_score
         return abs_score
 
     def compute_bvp_hrv_score(self, hrv, hr_score=None):
@@ -181,9 +194,9 @@ class StressFusionEngine:
 
         sqi_ok = (not _is_valid_number(sqi)) or (float(sqi) >= self.min_sqi_threshold)
         sqi_factor = _clamp01(float(sqi)) if _is_valid_number(sqi) else 1.0
-        phys_quality = max(0.80, sqi_factor)
+        phys_quality = max(0.55, min(1.0, sqi_factor / 0.40))
 
-        if sqi_ok:
+        if sqi_ok and float(sqi_factor) >= 0.20:
             self._update_baselines(hr_bpm=hr_bpm, hrv=hrv)
 
         hr_score = self.compute_hr_score(hr_bpm) if sqi_ok else None
@@ -192,20 +205,31 @@ class StressFusionEngine:
         weighted_sum = self.facial_weight * facial_score
         total_weight = self.facial_weight
         active_count = 1
+        phys_sum = 0.0
+        phys_weight = 0.0
 
         if hr_score is not None:
             w_hr = self.hr_weight * phys_quality
             weighted_sum += w_hr * hr_score
             total_weight += w_hr
+            phys_sum += w_hr * hr_score
+            phys_weight += w_hr
             active_count += 1
 
         if bvp_hrv_score is not None:
             w_bvp = self.bvp_hrv_weight * phys_quality
             weighted_sum += w_bvp * bvp_hrv_score
             total_weight += w_bvp
+            phys_sum += w_bvp * bvp_hrv_score
+            phys_weight += w_bvp
             active_count += 1
 
         raw_combined = _clamp01(weighted_sum / max(total_weight, 1e-6))
+
+        # Prevent neutral speaking expressions from vetoing clear sympathetic HR/HRV arousal.
+        if hr_score is not None and hr_score >= 0.50 and phys_weight > 0:
+            phys_joint = _clamp01(phys_sum / phys_weight)
+            raw_combined = max(raw_combined, _clamp01(0.75 * phys_joint + 0.25 * facial_score))
 
         self._score_buffer.append(raw_combined)
         combined_score = float(np.mean(self._score_buffer))

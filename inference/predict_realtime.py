@@ -18,6 +18,7 @@ import sys
 import time
 import json
 import logging
+import warnings
 import argparse
 from collections import deque
 import numpy as np
@@ -160,7 +161,8 @@ class RealtimeTemporalStressPipeline:
         self.feature_buffer = deque(maxlen=self.micro_window_size)
         self.macro_feature_buffer = deque(maxlen=self.macro_span_frames)
         self.smooth_buffer = deque(maxlen=self.smooth_k)
-        self.hr_smooth_buffer = deque(maxlen=10)
+        self.hr_smooth_buffer = deque(maxlen=6)
+        self._hr_reject_streak = 0
         self.bvp_history = deque(maxlen=80)
         self._last_facial_sample_ts = 0.0
         self._facial_sample_interval = 1.0 / 6.0
@@ -217,6 +219,7 @@ class RealtimeTemporalStressPipeline:
         self.macro_feature_buffer.clear()
         self.smooth_buffer.clear()
         self.hr_smooth_buffer.clear()
+        self._hr_reject_streak = 0
         self.bvp_history.clear()
         self._last_facial_sample_ts = 0.0
         self._last_rppg_query_ts = None
@@ -272,19 +275,30 @@ class RealtimeTemporalStressPipeline:
         return tensor
 
     def _update_hr_robust(self, hr_val, sqi_val):
-        """Rejects 2x harmonic spikes / noisy jumps and updates HR with a rolling median."""
+        """Rejects 2x/0.5x harmonic spikes & motion drops and updates HR with a rolling median."""
         if hr_val is None or not np.isfinite(hr_val):
             return
         hr = float(hr_val)
-        if hr < 45.0 or hr > 165.0:
+        if hr < 48.0 or hr > 165.0:
             return
         sqi = float(sqi_val) if (sqi_val is not None and np.isfinite(sqi_val)) else 0.5
+
+        base_hr = getattr(self.fusion_engine, "hr_baseline", None)
+        if base_hr is not None and getattr(self.fusion_engine, "baseline_locked", False):
+            # Reject speech/motion sub-harmonic dips well below resting HR unless signal quality is very high.
+            if hr < max(50.0, 0.72 * float(base_hr)) and sqi < 0.70:
+                return
+
         if len(self.hr_smooth_buffer) >= 3:
             med = float(np.median(self.hr_smooth_buffer))
-            is_harmonic_jump = abs(hr - 2.0 * med) < 20.0 and med < 90.0
-            is_noisy_jump = abs(hr - med) > 18.0 and sqi < 0.60
+            is_harmonic_jump = abs(hr - 2.0 * med) < 18.0 and med >= 58.0 and hr > 130.0
+            is_noisy_jump = abs(hr - med) > 20.0 and sqi < 0.55
             if is_harmonic_jump or is_noisy_jump:
-                return
+                self._hr_reject_streak += 1
+                if self._hr_reject_streak < 6 or sqi < 0.35:
+                    return
+                self.hr_smooth_buffer.clear()
+        self._hr_reject_streak = 0
         self.hr_smooth_buffer.append(hr)
         self.latest_hr_bpm = float(np.median(self.hr_smooth_buffer))
 
@@ -408,7 +422,9 @@ class RealtimeTemporalStressPipeline:
                 # Prefer open-rppg HRV when SQI > 0.5, otherwise fall back to BVP peak HRV.
                 hrv_val = {}
                 if self.latest_sqi is not None and self.latest_sqi > 0.5:
-                    hrv_res = self.rppg_model.hr(start=-15, end=None, return_hrv=True)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        hrv_res = self.rppg_model.hr(start=-15, end=None, return_hrv=True)
                     if hrv_res and isinstance(hrv_res.get("hrv"), dict):
                         hrv_val = hrv_res["hrv"]
                 if not hrv_val and len(bvp_wave) >= 90:

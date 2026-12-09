@@ -267,6 +267,22 @@ def run_ubfc_phys_evaluation(
                     video_backend=video_backend,
                 )
                 subj_rows.extend(t_rows)
+                if task == "T1" and t_rows:
+                    t1_settled = [
+                        r for r in t_rows
+                        if r["time_sec"] >= 15.0 and (r["sqi"] is None or r["sqi"] >= 0.20)
+                    ]
+                    if len(t1_settled) < 4:
+                        t1_settled = t_rows
+                    hr_vals = [r["heart_rate_bpm"] for r in t1_settled if r["heart_rate_bpm"] is not None]
+                    rmssd_vals = [r["rmssd"] for r in t1_settled if r["rmssd"] is not None]
+                    cal_hr = float(np.median(hr_vals)) if hr_vals else None
+                    cal_rmssd = float(np.median(rmssd_vals)) if rmssd_vals else None
+                    pipeline.fusion_engine.set_resting_baseline(
+                        hr_baseline=cal_hr,
+                        rmssd_baseline=cal_rmssd,
+                        lock=True,
+                    )
 
             if not subj_rows:
                 continue
