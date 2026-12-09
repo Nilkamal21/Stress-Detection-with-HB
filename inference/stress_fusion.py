@@ -46,10 +46,10 @@ class StressFusionEngine:
 
     def __init__(
         self,
-        facial_weight=0.36,
-        hr_weight=0.36,
-        bvp_hrv_weight=0.28,
-        decision_threshold=0.52,
+        facial_weight=0.38,
+        hr_weight=0.37,
+        bvp_hrv_weight=0.25,
+        decision_threshold=0.45,
         hr_delta_scale_bpm=12.0,
         hr_abs_calm_bpm=85.0,
         hr_abs_stress_bpm=115.0,
@@ -122,7 +122,7 @@ class StressFusionEngine:
         if self.hr_baseline is not None:
             delta_hr = hr - self.hr_baseline
             delta_score = _clamp01(delta_hr / max(self.hr_delta_scale_bpm, 1e-6))
-            return 0.80 * delta_score + 0.20 * abs_score
+            return 0.65 * delta_score + 0.35 * abs_score
         return abs_score
 
     def compute_bvp_hrv_score(self, hrv, hr_score=None):
